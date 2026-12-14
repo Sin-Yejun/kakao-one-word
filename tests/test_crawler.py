@@ -63,14 +63,15 @@ def test_save_and_load(tmp_data_dir):
     assert result["2026-04-11"]["title"] == "test"
 
 
-def test_save_keeps_only_3(tmp_data_dir):
-    save_to_json("2026-04-09", {"title": "a"})
-    save_to_json("2026-04-10", {"title": "b"})
-    save_to_json("2026-04-11", {"title": "c"})
-    save_to_json("2026-04-12", {"title": "d"})
+def test_save_keeps_only_latest_entries(tmp_data_dir):
+    from crawler import MAX_ENTRIES
+    days = [f"2026-04-{d:02d}" for d in range(1, MAX_ENTRIES + 2)]
+    for d in days:
+        save_to_json(d, {"title": d})
     result = load_json()
-    assert len(result) == 3
-    assert "2026-04-09" not in result
+    assert len(result) == MAX_ENTRIES
+    assert days[0] not in result
+    assert days[-1] in result
 
 
 # --- parse_meditation tests ---
@@ -118,6 +119,27 @@ def test_parse_meditation_prayer_includes_together():
     assert "양육과정" in result["prayer"]
 
 
+# 아직 안 올라온 날짜에 원본 사이트가 돌려주는 빈 페이지 (구조는 같고 내용만 없다)
+PLACEHOLDER_HTML = '''
+<html><body>
+<section class="qt_area qt_meditation sol_qt_area">
+  <p class="sbj">등록된 성경 구절이 없습니다</p>
+  <p class="word">오늘의 본문 : </p>
+  <p class="word">오늘의 한 구절 : </p>
+</section>
+<section class="qt_cont_sec"><h4 class="tit">오늘의 한 구절</h4><div class="cont"></div></section>
+<section class="qt_cont_sec"><h4 class="tit">한 구절 묵상</h4><div class="cont"></div></section>
+<section class="qt_cont_sec"><h4 class="tit">묵상질문</h4><div class="cont"></div></section>
+<section class="qt_cont_sec"><h4 class="tit">심정이 통하는 기도</h4><div class="cont"></div></section>
+</body></html>
+'''
+
+
+def test_parse_meditation_rejects_unpublished_placeholder():
+    with pytest.raises(ValueError):
+        parse_meditation(PLACEHOLDER_HTML)
+
+
 def test_parse_meditation_missing_section():
     incomplete = "<html><body><section class='qt_area qt_meditation'><p class='sbj'>제목</p></section></body></html>"
     with pytest.raises(ValueError):
@@ -143,11 +165,67 @@ async def test_crawl_today_success():
         assert result["title"] == "하나님을 인정하는 삶"
 
 
+@pytest.fixture
+def fixed_now(monkeypatch):
+    """crawler 가 보는 현재 시각을 2026-04-11 09:00 KST 로 고정한다."""
+    import crawler
+    from datetime import datetime
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 4, 11, 9, 0, tzinfo=crawler.KST)
+
+    monkeypatch.setattr(crawler, "datetime", FixedDatetime)
+
+
+def _fake_crawl(published):
+    """published 에 있는 날짜만 성공하는 crawl_today 대역."""
+    from unittest.mock import AsyncMock
+
+    async def crawl(date_str):
+        if date_str not in published:
+            raise ValueError("No meditation published yet")
+        return {"title": date_str}
+
+    return AsyncMock(side_effect=crawl)
+
+
 @pytest.mark.asyncio
-async def test_crawl_and_save_skips_existing(tmp_data_dir):
+async def test_crawl_and_save_prefetches_upcoming_days(tmp_data_dir, fixed_now):
+    from unittest.mock import patch
+    fake = _fake_crawl({"2026-04-11", "2026-04-12", "2026-04-13"})
+    with patch("crawler.crawl_today", fake):
+        assert await crawl_and_save() is True
+    assert sorted(load_json()) == ["2026-04-11", "2026-04-12", "2026-04-13"]
+
+
+@pytest.mark.asyncio
+async def test_crawl_and_save_skips_existing(tmp_data_dir, fixed_now):
     from unittest.mock import patch
     save_to_json("2026-04-11", {"title": "existing"})
-    with patch("crawler.datetime") as mock_dt:
-        mock_dt.now.return_value.strftime.return_value = "2026-04-11"
-        result = await crawl_and_save()
-        assert result is True
+    save_to_json("2026-04-12", {"title": "existing"})
+    fake = _fake_crawl({"2026-04-11", "2026-04-12", "2026-04-13"})
+    with patch("crawler.crawl_today", fake):
+        assert await crawl_and_save() is True
+    fake.assert_awaited_once_with("2026-04-13")
+    assert load_json()["2026-04-11"]["title"] == "existing"
+
+
+@pytest.mark.asyncio
+async def test_crawl_and_save_tolerates_unpublished_future(tmp_data_dir, fixed_now):
+    from unittest.mock import patch
+    fake = _fake_crawl({"2026-04-11"})
+    with patch("crawler.crawl_today", fake):
+        assert await crawl_and_save() is True
+    assert sorted(load_json()) == ["2026-04-11"]
+
+
+@pytest.mark.asyncio
+async def test_crawl_and_save_fails_when_today_missing(tmp_data_dir, fixed_now):
+    from unittest.mock import patch
+    fake = _fake_crawl({"2026-04-12"})
+    with patch("crawler.crawl_today", fake):
+        assert await crawl_and_save() is False
+    # 오늘이 실패해도 받을 수 있는 미래 날짜는 저장해 둔다
+    assert sorted(load_json()) == ["2026-04-12"]
