@@ -1,6 +1,6 @@
 import json
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from zoneinfo import ZoneInfo
@@ -15,6 +15,13 @@ KST = ZoneInfo("Asia/Seoul")
 DATA_PATH = Path(__file__).resolve().parent / "data" / "meditation.json"
 CRAWL_URL = "https://www.woorichurch.org/modu/ov/ov_meditation.asp?ov_date={date}&Page=1"
 
+# 원본 사이트는 며칠 뒤 묵상까지 미리 올려 둔다. 오늘 것만 받으면 GitHub Actions
+# 예약 실행이 몇 시간씩 밀릴 때마다 그동안 어제 날짜가 나가므로, 오늘부터
+# PREFETCH_DAYS 일 뒤까지 미리 받아 둔다. 그러면 자정에 이미 오늘 데이터가 배포돼 있다.
+PREFETCH_DAYS = 2
+# 미리 받은 날짜(오늘~모레) + 대체용 과거 날짜 2개
+MAX_ENTRIES = PREFETCH_DAYS + 3
+
 
 def load_json() -> dict:
     if not DATA_PATH.exists():
@@ -26,9 +33,9 @@ def save_to_json(date_str: str, data: dict) -> None:
     contents = load_json()
     contents[date_str] = data
 
-    # 최신 3일치만 유지
+    # 최신 MAX_ENTRIES 일치만 유지
     sorted_keys = sorted(contents.keys(), reverse=True)
-    contents = {k: contents[k] for k in sorted_keys[:3]}
+    contents = {k: contents[k] for k in sorted_keys[:MAX_ENTRIES]}
 
     DATA_PATH.parent.mkdir(parents=True, exist_ok=True)
     DATA_PATH.write_text(json.dumps(contents, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -148,6 +155,11 @@ def parse_meditation(html: str) -> dict:
             formatted.append(line)
     prayer = "\n".join(formatted).strip()
 
+    # 아직 안 올라온 날짜는 "등록된 성경 구절이 없습니다" 라는 빈 페이지가 온다.
+    # 구조는 같아서 파싱은 되므로, 본문이 비었으면 저장하지 않도록 실패 처리한다.
+    if not bible_verse or not meditation:
+        raise ValueError(f"No meditation published yet ({title})")
+
     return {
         "title": title,
         "bible_book": bible_book,
@@ -172,20 +184,32 @@ async def crawl_today(date_str: str) -> dict:
 
 
 async def crawl_and_save() -> bool:
-    """Crawl today's meditation (KST) and save it. Skip if already saved."""
-    try:
-        date_str = datetime.now(KST).strftime("%Y-%m-%d")
-        contents = load_json()
+    """오늘(KST)부터 PREFETCH_DAYS 일 뒤까지 묵상을 받아 저장한다.
+
+    이미 있는 날짜는 건너뛴다. 오늘 데이터가 결국 없으면 False 를 돌려준다
+    (워크플로를 실패로 표시해 알아챌 수 있게). 미래 날짜는 아직 안 올라왔을 수
+    있으므로 실패해도 경고만 남긴다.
+    """
+    today = datetime.now(KST).date()
+    dates = [(today + timedelta(days=i)).isoformat() for i in range(PREFETCH_DAYS + 1)]
+    contents = load_json()
+
+    for date_str in dates:
         if date_str in contents:
             logger.info("Data for %s already exists, skipping crawl.", date_str)
-            return True
-        data = await crawl_today(date_str)
+            continue
+        try:
+            data = await crawl_today(date_str)
+        except Exception:
+            if date_str == dates[0]:
+                logger.exception("Failed to crawl meditation for today (%s).", date_str)
+            else:
+                logger.warning("Meditation for %s not available yet.", date_str, exc_info=True)
+            continue
         save_to_json(date_str, data)
         logger.info("Saved meditation for %s.", date_str)
-        return True
-    except Exception:
-        logger.exception("Failed to crawl and save meditation.")
-        return False
+
+    return dates[0] in load_json()
 
 
 if __name__ == "__main__":
